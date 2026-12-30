@@ -6,6 +6,8 @@
 
 Open-source instant replay for Windows 11 with FFmpeg and NVENC.
 
+<p align="center"><img src="demo.gif" width="960" alt="KestrelClip demo"></p>
+
 **[Download Windows 64-bit `.exe` (No Python Required)](https://github.com/runhavocc/kestrel-clip/releases/latest)**
 
 Extract the zip. To link the suite apps, extract every zip into the same parent folder. Needs an NVIDIA GPU. FFmpeg is downloaded on first use if you don't have it. The build is unsigned, so SmartScreen may warn: choose **More info**, then **Run anyway**.
@@ -33,6 +35,12 @@ Open-source instant replay for Windows 11: FFmpeg + NVENC, no telemetry, no acco
 - Captures the primary monitor. Game and mic audio are mixed into one track; set volumes before starting to include the mic.
 
 License: GPL-3.0.
+
+## FAQ
+
+### Why does Windows SmartScreen warn on the `.exe`?
+
+The builds are unsigned. Code-signing certificates typically cost $100-300+ a year, and this is a free open-source project. SmartScreen warns about unsigned or little-known downloads; choose **More info**, then **Run anyway**. The full Python source code is in this repository, so you can read it or run the app from source instead.
 
 ## Why This vs. Paid/Bloated Apps
 
