@@ -3,3 +3,4 @@ psutil>=7
 pywin32>=306
 numpy>=2
 soundcard>=0.4.4
+dxcam>=0.1.0

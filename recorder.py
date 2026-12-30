@@ -1,6 +1,6 @@
 """FFmpeg replay engine: capture, ring buffer, audio, save, thumbnails, trim, compress."""
 import sys
-import ctypes, io, re, shutil, subprocess, tempfile, threading, time, urllib.request, zipfile
+import ctypes, io, queue, re, shutil, socket, subprocess, tempfile, threading, time, urllib.request, zipfile
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
@@ -40,7 +40,7 @@ def must(*args):
 
 
 def video_source(w, h, fps):
-    """First working (input args, output filter args): GPU ddagrab, CPU scale, then gdigrab."""
+    """Fallback without dxcam. First working (input args, output filter args): ddagrab, then gdigrab."""
     dda = f"ddagrab=framerate={fps}:draw_mouse=1"
     u = ctypes.windll.user32
     u.SetProcessDPIAware()
@@ -59,10 +59,97 @@ def video_source(w, h, fps):
     raise RuntimeError("No capture method works with NVENC:\n" + errors)
 
 
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("handle", ctypes.c_void_p), ("pos", wintypes.POINT)]
+
+
+class ICONINFO(ctypes.Structure):
+    _fields_ = [("icon", wintypes.BOOL), ("x", wintypes.DWORD), ("y", wintypes.DWORD),
+                ("mask", ctypes.c_void_p), ("color", ctypes.c_void_p)]
+
+
+def cursor_painter():
+    """Desktop Duplication frames have no mouse pointer: returns frame -> frame with it drawn on."""
+    import numpy as np
+    user, gdi = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+    H, I = ctypes.c_void_p, ctypes.c_int
+    for fn, res, args in (
+            (user.GetCursorInfo, I, [H]), (user.GetIconInfo, I, [H, H]),
+            (user.DrawIconEx, I, [H, I, I, H, I, I, I, H, I]), (gdi.GetObjectW, I, [H, I, H]),
+            (gdi.CreateCompatibleDC, H, [H]), (gdi.CreateDIBSection, H, [H, H, I, H, H, I]),
+            (gdi.SelectObject, H, [H, H]), (gdi.DeleteObject, I, [H]), (gdi.DeleteDC, I, [H])):
+        fn.restype, fn.argtypes = res, args
+    shapes = {}
+
+    def load(handle):
+        info = ICONINFO()
+        if not user.GetIconInfo(handle, ctypes.byref(info)):
+            return None
+        bitmap = (ctypes.c_long * 8)()  # BITMAP: type, width, height, ...
+        gdi.GetObjectW(info.mask, ctypes.sizeof(bitmap), bitmap)
+        w, h = bitmap[1], bitmap[2] if info.color else bitmap[2] // 2
+        header = (ctypes.c_uint32 * 10)(40, w, -h & 0xFFFFFFFF, 1 | 32 << 16)  # top-down 32-bit
+        bits = ctypes.c_void_p()
+        dc = gdi.CreateCompatibleDC(None)
+        dib = gdi.CreateDIBSection(dc, header, 0, ctypes.byref(bits), None, 0)
+        old = gdi.SelectObject(dc, dib)
+        renders = []
+        for fill in (0, 255):  # drawn over black and over white to recover transparency
+            ctypes.memset(bits, fill, w * h * 4)
+            user.DrawIconEx(dc, 0, 0, handle, w, h, 0, None, 3)
+            gdi.GdiFlush()
+            pixels = ctypes.cast(bits, ctypes.POINTER(ctypes.c_ubyte))
+            renders.append(np.ctypeslib.as_array(pixels, (h, w, 4))[..., :3].astype(np.int16))
+        gdi.SelectObject(dc, old)
+        for obj in (dib, info.mask, info.color):
+            if obj:
+                gdi.DeleteObject(obj)
+        gdi.DeleteDC(dc)
+        black, white = renders
+        keep = white - black  # how much of the screen shows through
+        return (info.x, info.y, black.astype(np.uint16), np.clip(keep, 0, 255).astype(np.uint16),
+                (keep < 0).any(axis=2))  # pixels that invert what is under them (text I-beam)
+
+    def paint(frame):
+        cursor = CURSORINFO(size=ctypes.sizeof(CURSORINFO))
+        if not user.GetCursorInfo(ctypes.byref(cursor)) or not cursor.flags & 1:  # hidden in most games
+            return frame
+        if cursor.handle not in shapes:
+            shapes[cursor.handle] = load(cursor.handle)
+        if not shapes[cursor.handle]:
+            return frame
+        hot_x, hot_y, color, keep, invert = shapes[cursor.handle]
+        x, y = cursor.pos.x - hot_x, cursor.pos.y - hot_y
+        h, w = invert.shape
+        x0, y0 = max(x, 0), max(y, 0)
+        x1, y1 = min(x + w, frame.shape[1]), min(y + h, frame.shape[0])
+        if x0 >= x1 or y0 >= y1:
+            return frame
+        frame = frame.copy()
+        area = frame[y0:y1, x0:x1, :3]
+        cut = slice(y0 - y, y1 - y), slice(x0 - x, x1 - x)
+        mixed = np.minimum(color[cut] + area * keep[cut] // 255, 255)
+        area[...] = np.where(invert[cut][..., None], 255 - area, mixed)
+        return frame
+
+    return paint
+
+
+def accept_audio(server):
+    """Wait for FFmpeg to open the audio input; returns the function that writes to it."""
+    with server:
+        server.settimeout(30)
+        conn = server.accept()[0]
+    conn.settimeout(None)
+    return conn.sendall
+
+
 class Recorder:
     def __init__(self):
         self.proc = None
-        self.stop_flag = threading.Event()
+        self.stop_flag, self.go = threading.Event(), threading.Event()
+        self.threads, self.capture_error, self.t0 = [], "", 0.0
         self.volume = {"system": 1.0, "mic": 0.0}
         self.audio_error = ""
         self.device = {"system": "", "mic": ""}  # "" follows the Windows default
@@ -71,14 +158,46 @@ class Recorder:
     def running(self):
         return bool(self.proc and self.proc.poll() is None)
 
+    def _spawn(self, target, *args):
+        thread = threading.Thread(target=target, args=args, daemon=True)
+        thread.start()
+        self.threads.append(thread)
+
     def start(self, preset, seconds, codec="h264_nvenc"):
+        try:
+            self._start(preset, seconds, codec)
+        except Exception:
+            self.stop()  # release the display if FFmpeg never started
+            raise
+
+    def _start(self, preset, seconds, codec):
         w, h, fps, mbps = PRESETS[preset]
         self.seconds = seconds
-        inp, out = video_source(w, h, fps)
-        self.method = "gdigrab" if "gdigrab" in inp else "ddagrab"
+        self.stop_flag, self.go = threading.Event(), threading.Event()
+        self.threads, self.capture_error = [], ""
+        ctypes.windll.user32.SetProcessDPIAware()
+        frames, ready = queue.Queue(maxsize=fps // 2), queue.Queue()
+        self._spawn(self._video, self.stop_flag, self.go, ready, frames, fps)
+        try:
+            size = ready.get(timeout=15)
+        except queue.Empty:
+            size = None
+        own = isinstance(size, tuple)
+        if own:  # frames come from our own wall-clock ticker
+            inp = ["-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo", "-pix_fmt", "bgra",
+                   "-s", "%dx%d" % size, "-r", str(fps), "-i", "-"]
+            out = [] if size == (w, h) else ["-vf", f"scale={w}:{h},format=yuv420p"]
+            self.method = "dxcam"
+        else:  # dxcam missing or unable to start: let FFmpeg capture
+            self.stop_flag.set()
+            self.go.set()
+            self.stop_flag, self.threads = threading.Event(), []
+            inp, out = video_source(w, h, fps)
+            self.method = "gdigrab" if "gdigrab" in inp else "ddagrab"
         self.ring = Path(tempfile.mkdtemp(prefix="kclip_"))
-        args = [ffmpeg(), "-hide_banner", "-y", *inp,
-                "-f", "f32le", "-ar", str(RATE), "-ac", "2", "-i", "pipe:0",
+        server = socket.create_server(("127.0.0.1", 0))  # audio goes over loopback; stdin is for video
+        args = [ffmpeg(), "-hide_banner", "-y", *inp, "-probesize", "32", "-analyzeduration", "0",
+                "-f", "f32le", "-ar", str(RATE), "-ac", "2", "-i", f"tcp://127.0.0.1:{server.getsockname()[1]}",
                 *out, "-c:v", codec, "-preset", "p4", "-tune", "ll", "-b:v", f"{mbps}M",
                 "-maxrate", f"{mbps}M", "-bufsize", f"{mbps * 2}M", "-rc", "vbr", "-cq", "20",
                 # constant frame rate, one IDR per second so segments split cleanly
@@ -89,13 +208,86 @@ class Recorder:
         with open(self.ring / "ffmpeg.log", "wb") as log:
             self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stderr=log,
                                          creationflags=NOWIN | subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
-        self.stop_flag = threading.Event()
-        threading.Thread(target=self._audio, args=(self.stop_flag, self.proc.stdin), daemon=True).start()
+        self.t0 = time.perf_counter()  # video and audio share this clock
+        if own:
+            self._spawn(self._write, self.stop_flag, frames, self.proc.stdin)
+            self.go.set()
+        self._spawn(self._audio, self.stop_flag, server, not own)
 
-    def _audio(self, stop, pipe):
+    def _video(self, stop, go, ready, frames, fps):
+        """Queue one BGRA frame per tick of a wall clock, read through dxcam (Desktop Duplication).
+
+        Paced much more evenly than FFmpeg's ddagrab source in frame-timestamp tests at 180 Hz.
+        """
+        try:
+            ctypes.windll.ole32.CoInitialize(None)
+            import dxcam
+            import numpy as np
+            camera = dxcam.create(output_color="BGRA")
+            paint = cursor_painter()
+        except Exception as e:
+            ready.put(e)
+            return
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentThread.restype = ctypes.c_void_p
+        kernel.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        kernel.SetThreadPriority(kernel.GetCurrentThread(), 2)  # keep ticking while a game is busy
+        w, h = camera.width, camera.height
+        ready.put((w, h))
+        n = 0
+        try:
+            go.wait()
+            camera.start(target_fps=fps, video_mode=True)  # dxcam's high-resolution timer sets the pace
+            while not stop.is_set():
+                shot = camera.get_latest_frame()
+                if shot is None:
+                    raise RuntimeError("dxcam stopped capturing")
+                behind = (time.perf_counter() - self.t0) * fps - n
+                if behind > 2 * fps:  # stalled (PC slept, screen locked): move the clock, audio follows
+                    self.t0 += behind / fps
+                    behind = 1
+                if behind < -1:  # ahead of the audio clock: skip this frame
+                    continue
+                frame = paint(shot)
+                if frame.shape[:2] != (h, w):  # display mode changed: keep the pipe's frame size
+                    frame = frame[np.arange(h) * frame.shape[0] // h][:, np.arange(w) * frame.shape[1] // w]
+                for _ in range(int(behind) if behind > 2 else 1):  # repeat only to make up real lag
+                    while not stop.is_set():
+                        try:
+                            frames.put(frame, timeout=0.2)
+                            break
+                        except queue.Full:
+                            pass
+                    n += 1
+        except Exception as e:
+            self.capture_error = f"Screen capture failed: {e!r}"
+            if self.proc:
+                self.proc.terminate()  # so the app notices and shows the error
+        finally:
+            camera.release()
+
+    def _write(self, stop, frames, pipe):
+        """Separate from the ticker, so a busy encoder never delays when a frame is sampled."""
+        try:
+            while not stop.is_set():
+                try:
+                    pipe.write(frames.get(timeout=0.2))
+                    pipe.flush()
+                except queue.Empty:
+                    pass
+        except (OSError, ValueError):
+            pass
+
+    def _audio(self, stop, server, clock_from_connect):
         """Mix loopback + mic on a wall clock, padding silence so audio never stalls video."""
+        try:
+            write = accept_audio(server)
+        except OSError:
+            return
+        if clock_from_connect:  # FFmpeg opens audio only once ddagrab is already capturing
+            self.t0 = time.perf_counter()
         buffers = {"system": bytearray(), "mic": bytearray()}
-        start, sent = time.perf_counter(), 0
+        sent = 0
 
         def pump(kind):
             try:
@@ -112,7 +304,7 @@ class Recorder:
                     while not stop.is_set():
                         data = r.record(960).astype("float32").tobytes()
                         if first:  # place the first samples AUDIO_DELAY after their capture time
-                            lead = int((time.perf_counter() - start + AUDIO_DELAY) * RATE) - 960 - sent
+                            lead = int((time.perf_counter() - self.t0 + AUDIO_DELAY) * RATE) - 960 - sent
                             buffers[kind] += bytes(max(lead, 0) * 8)
                             first = False
                         buffers[kind] += data
@@ -126,8 +318,8 @@ class Recorder:
         try:
             while not stop.is_set():
                 time.sleep(0.02)
-                # never feed FFmpeg late audio: it holds back ddagrab to wait, which freezes frames
-                n = int((time.perf_counter() - start) * RATE) - sent
+                # never feed FFmpeg late audio: it holds back video to wait, which freezes frames
+                n = int((time.perf_counter() - self.t0) * RATE) - sent
                 if n <= 0:
                     continue
                 mix = np.zeros(n * 2, "float32")
@@ -137,16 +329,21 @@ class Recorder:
                     a = np.frombuffer(bytes(buf[:n * 8]), "float32")
                     del buf[:n * 8]
                     mix[:a.size] += a * self.volume[kind]
-                pipe.write(np.clip(mix, -1, 1).tobytes())
+                write(np.clip(mix, -1, 1).tobytes())
                 sent += n
         except (OSError, ValueError):
             pass
 
     def stop(self):
         self.stop_flag.set()
+        self.go.set()
         if self.proc:
             self.proc.terminate()
             self.proc.wait(5)
+        for thread in self.threads:  # lets dxcam release the display before the next start
+            thread.join(2)
+        self.threads = []
+        if self.proc:
             try:
                 self.proc.stdin.close()
             except OSError:
@@ -155,7 +352,7 @@ class Recorder:
             shutil.rmtree(self.ring, ignore_errors=True)
 
     def log(self):
-        return (self.ring / "ffmpeg.log").read_text(errors="replace")[-800:]
+        return self.capture_error or (self.ring / "ffmpeg.log").read_text(errors="replace")[-800:]
 
     def save(self, title, seconds=None):
         """Join the newest segments and keep the last N seconds, without stopping capture."""
