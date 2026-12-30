@@ -1,0 +1,14 @@
+* { font-family: "Segoe UI"; font-size: 13px; color: #e6edf7; }
+QMainWindow, QDialog, QMessageBox, QMenu { background: #0d1117; }
+QFrame#sidebar { background: rgba(30,41,59,170); border: 1px solid #2a303d; border-radius: 16px; }
+QLabel#logo { font-size: 17px; font-weight: 700; color: #22e4ff; }
+QLabel#pill { border: 1px solid #22e4ff; border-radius: 12px; padding: 10px; color: #22e4ff; }
+QPushButton, QComboBox, QLineEdit { background: #1a2130; border: 1px solid #2a303d; border-radius: 10px; padding: 7px 10px; }
+QPushButton:hover, QComboBox:hover, QLineEdit:focus { border-color: #22e4ff; }
+QPushButton#primary { background: #22e4ff; color: #071018; font-weight: 700; min-height: 30px; }
+QListWidget { background: transparent; border: none; }
+QListWidget::item { background: #151b27; border: 1px solid #2a303d; border-radius: 12px; padding: 8px; }
+QListWidget::item:hover, QListWidget::item:selected { border-color: #22e4ff; }
+QSlider::groove:horizontal { height: 4px; background: #2a303d; }
+QSlider::handle:horizontal { width: 14px; margin: -6px 0; border-radius: 7px; background: #22e4ff; }
+QComboBox QAbstractItemView { background: #1a2130; selection-background-color: #22e4ff; selection-color: #071018; }
