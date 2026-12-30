@@ -9,6 +9,7 @@ ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resol
 CLIPS = ROOT / "clips"
 NOWIN = subprocess.CREATE_NO_WINDOW
 RATE, SEG = 48000, 2
+AUDIO_DELAY = 0.1  # capture headroom inside the audio stream; save() shifts it back out
 PRESETS = {f"{h}p {f} FPS - {m} Mbps": (h * 16 // 9, h, f, m) for h, f, m in (
     (1080, 60, 15), (1080, 60, 25), (1080, 60, 40), (1080, 120, 35), (1080, 120, 50), (720, 60, 8))}
 URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
@@ -40,7 +41,7 @@ def must(*args):
 
 def video_source(w, h, fps):
     """First working (input args, output filter args): GPU ddagrab, CPU scale, then gdigrab."""
-    dda = f"ddagrab=framerate={fps}"
+    dda = f"ddagrab=framerate={fps}:draw_mouse=1"
     u = ctypes.windll.user32
     u.SetProcessDPIAware()
     options = [(["-f", "lavfi", "-i", f"{dda},scale_d3d11={w}:{h}:format=nv12"], []),
@@ -79,17 +80,22 @@ class Recorder:
         args = [ffmpeg(), "-hide_banner", "-y", *inp,
                 "-f", "f32le", "-ar", str(RATE), "-ac", "2", "-i", "pipe:0",
                 *out, "-c:v", codec, "-preset", "p4", "-tune", "ll", "-b:v", f"{mbps}M",
-                "-maxrate", f"{mbps}M", "-bufsize", f"{mbps * 2}M", "-g", str(fps * SEG),
-                "-forced-idr", "1", "-c:a", "aac", "-b:a", "192k", "-f", "segment",
+                "-maxrate", f"{mbps}M", "-bufsize", f"{mbps * 2}M", "-rc", "vbr", "-cq", "20",
+                # constant frame rate, one IDR per second so segments split cleanly
+                "-fps_mode", "cfr", "-r", str(fps), "-g", str(fps), "-keyint_min", str(fps),
+                "-sc_threshold", "0", "-no-scenecut", "1", "-forced-idr", "1",
+                "-force_key_frames", "expr:gte(t,n_forced)", "-c:a", "aac", "-b:a", "192k", "-f", "segment",
                 "-segment_time", str(SEG), "-segment_wrap", str(seconds // SEG + 4), str(self.ring / "s%03d.ts")]
         with open(self.ring / "ffmpeg.log", "wb") as log:
-            self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stderr=log, creationflags=NOWIN)
+            self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stderr=log,
+                                         creationflags=NOWIN | subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
         self.stop_flag = threading.Event()
         threading.Thread(target=self._audio, args=(self.stop_flag, self.proc.stdin), daemon=True).start()
 
     def _audio(self, stop, pipe):
         """Mix loopback + mic on a wall clock, padding silence so audio never stalls video."""
         buffers = {"system": bytearray(), "mic": bytearray()}
+        start, sent = time.perf_counter(), 0
 
         def pump(kind):
             try:
@@ -102,8 +108,14 @@ class Recorder:
                 except IndexError:  # saved device is unplugged
                     dev = sc.get_microphone(default.id, include_loopback=loop)
                 with dev.recorder(RATE, channels=2, blocksize=960) as r:
+                    first = True
                     while not stop.is_set():
-                        buffers[kind] += r.record(960).astype("float32").tobytes()
+                        data = r.record(960).astype("float32").tobytes()
+                        if first:  # place the first samples AUDIO_DELAY after their capture time
+                            lead = int((time.perf_counter() - start + AUDIO_DELAY) * RATE) - 960 - sent
+                            buffers[kind] += bytes(max(lead, 0) * 8)
+                            first = False
+                        buffers[kind] += data
             except Exception as e:
                 self.audio_error = f"{kind} audio: {e}"
 
@@ -111,11 +123,11 @@ class Recorder:
         if self.volume["mic"] > 0:
             threading.Thread(target=pump, args=("mic",), daemon=True).start()
         import numpy as np
-        start, sent = time.perf_counter(), 0
         try:
             while not stop.is_set():
                 time.sleep(0.02)
-                n = int((time.perf_counter() - start - 0.1) * RATE) - sent
+                # never feed FFmpeg late audio: it holds back ddagrab to wait, which freezes frames
+                n = int((time.perf_counter() - start) * RATE) - sent
                 if n <= 0:
                     continue
                 mix = np.zeros(n * 2, "float32")
@@ -157,11 +169,14 @@ class Recorder:
             for s in segs:  # copy first: the ring keeps overwriting
                 shutil.copy2(s, tmp / s.name)
             (tmp / "list.txt").write_text("".join(f"file '{s.name}'\n" for s in segs))
-            must("-f", "concat", "-safe", "0", "-i", tmp / "list.txt", "-c", "copy", tmp / "all.mp4")
+            join = ["-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", tmp / "list.txt"]
+            must(*join, "-itsoffset", -AUDIO_DELAY, *join, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                 "-avoid_negative_ts", "make_zero", tmp / "all.mp4")
             CLIPS.mkdir(exist_ok=True)
             name = re.sub(r'[\\/:*?"<>|]+', "", title).strip()[:60] or "Desktop"
             out = CLIPS / f"{name}_{datetime.now():%Y-%m-%d_%H-%M-%S}.mp4"
-            must("-sseof", f"-{seconds}", "-i", tmp / "all.mp4", "-c", "copy", "-movflags", "+faststart", out)
+            must("-fflags", "+genpts", "-sseof", f"-{seconds}", "-i", tmp / "all.mp4", "-c", "copy",
+                 "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", out)
         thumbnail(out)
         return out
 
